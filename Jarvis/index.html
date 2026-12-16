@@ -49,16 +49,11 @@
 
   const MODEL_NAME = "gemini-3.5-flash-lite";
 
-  // Timings for Android Chrome audio conflict
-  const SILENCE_MS = 3000;             // 3s to finish speaking
-  const PRE_SPEAK_RELEASE_MS = 400;    // Wait for Android to release mic before TTS
-  const POST_SPEAK_WAIT_MS = 2000;     // Wait 2s after TTS ends before mic restarts
+  // Timings
+  const SILENCE_MS = 2500;             // Give you ~2.5-3s to finish talking
+  const PRE_SPEAK_RELEASE_MS = 350;    // Release mic before TTS (fixes Vivo audio-busy)
+  const POST_SPEAK_WAIT_MS = 3000;     // 3-second lock after TTS so it never hears itself
   const FETCH_TIMEOUT_MS = 15000;
-
-  // Clap detection
-  const CLAP_THRESHOLD = 0.22;
-  const CLAP_COOLDOWN_MS = 350;
-  const DOUBLE_CLAP_WINDOW_MS = 1300;
 
   const statusDiv = document.getElementById('status');
 
@@ -75,15 +70,6 @@
   let lastSpokenText = "";
   let lastSpokenTime = 0;
   let activeAbortController = null;
-
-  let audioCtx = null;
-  let analyser = null;
-  let micStream = null;
-  let clapCheckTimer = null;
-  let lastClapTime = 0;
-  let firstClapTime = 0;
-  let isMonitoringClaps = false;
-
   let audioUnlocked = false;
 
   function getSavedMemory() {
@@ -117,7 +103,7 @@
     } catch (e) {}
   }
 
-  function interruptEverything(reason) {
+  function interruptEverything() {
     speechSessionId++;
     isSpeaking = false;
     pendingTranscript = "";
@@ -130,55 +116,11 @@
       activeAbortController = null;
     }
     try { window.speechSynthesis.cancel(); } catch (e) {}
+    destroyRecognition();
 
-    ignoreVoiceUntil = Date.now() + 300;
+    ignoreVoiceUntil = Date.now() + 350;
     statusDiv.innerText = "Interrupted. Listening...";
-    setTimeout(() => startRecognition(true), 350);
-  }
-
-  async function startClapMonitor() {
-    if (isMonitoringClaps) return;
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      if (audioCtx.state === 'suspended') {
-        try { await audioCtx.resume(); } catch (e) {}
-      }
-      const source = audioCtx.createMediaStreamSource(micStream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      source.connect(analyser);
-      isMonitoringClaps = true;
-
-      const data = new Uint8Array(analyser.fftSize);
-      clapCheckTimer = setInterval(() => {
-        if (!analyser) return;
-        analyser.getByteTimeDomainData(data);
-        let sumSq = 0;
-        for (let i = 0; i < data.length; i++) {
-          const norm = (data[i] - 128) / 128;
-          sumSq += norm * norm;
-        }
-        const rms = Math.sqrt(sumSq / data.length);
-        const now = Date.now();
-
-        if (rms > CLAP_THRESHOLD && (now - lastClapTime) > CLAP_COOLDOWN_MS) {
-          lastClapTime = now;
-
-          if (isSpeaking) {
-            interruptEverything("loud spike while speaking");
-            firstClapTime = 0;
-            return;
-          }
-          if (firstClapTime && (now - firstClapTime) <= DOUBLE_CLAP_WINDOW_MS) {
-            firstClapTime = 0;
-            interruptEverything("double clap");
-          } else {
-            firstClapTime = now;
-          }
-        }
-      }, 40);
-    } catch (e) {}
+    setTimeout(() => startRecognition(true), 400);
   }
 
   function clearSilenceTimer() {
@@ -229,6 +171,11 @@
     if (prompt.length < 2) return;
     if (isSpeaking) return;
 
+    if (/^(stop|cancel|shut up|quiet|silence)$/i.test(prompt)) {
+      interruptEverything();
+      return;
+    }
+
     if (/\b(your name is|remember your name|you are called)\b/i.test(prompt)) {
       const match = prompt.match(/\b(?:your name is|you are called|remember your name is?)\s+([a-z0-9 ]+)/i);
       if (match && match[1]) {
@@ -261,7 +208,10 @@
     rec.interimResults = true;
     rec.lang = 'en-US';
 
-    rec.onstart = function() { isRecognizing = true; };
+    rec.onstart = function() {
+      isRecognizing = true;
+      statusDiv.innerText = "Listening...";
+    };
 
     rec.onresult = function(event) {
       if (isSpeaking || Date.now() < ignoreVoiceUntil) return;
@@ -303,7 +253,7 @@
     rec.onend = function() {
       isRecognizing = false;
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 150);
+        setTimeout(() => startRecognition(false), 200);
       }
     };
 
@@ -314,7 +264,7 @@
         return;
       }
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 150);
+        setTimeout(() => startRecognition(false), 350);
       }
     };
 
@@ -327,18 +277,22 @@
     if (forceFresh) destroyRecognition();
     if (!recognition) recognition = createRecognition();
     if (!recognition || isRecognizing) return;
-    try { recognition.start(); } catch (e) { isRecognizing = false; }
+    try {
+      recognition.start();
+    } catch (e) {
+      isRecognizing = false;
+    }
   }
 
   function restartRecognition(forceFresh = false) {
-    setTimeout(() => startRecognition(forceFresh), 150);
+    setTimeout(() => startRecognition(forceFresh), 200);
   }
 
   setInterval(() => {
     if (isSpeaking || Date.now() < ignoreVoiceUntil) return;
     if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) return;
     if (!isRecognizing) startRecognition(false);
-  }, 1500);
+  }, 2000);
 
   let speakQueue = [];
   let speakingQueue = false;
@@ -377,12 +331,15 @@
     utterance.volume = 1.0;
 
     utterance.onend = () => processSpeakQueue(sessionId);
-    utterance.onerror = (e) => {
-      statusDiv.innerText = "TTS error: " + (e.error || "unknown");
-      setTimeout(() => processSpeakQueue(sessionId), 400);
+    utterance.onerror = () => {
+      setTimeout(() => processSpeakQueue(sessionId), 350);
     };
 
-    window.speechSynthesis.speak(utterance);
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch (e) {
+      setTimeout(() => processSpeakQueue(sessionId), 350);
+    }
   }
 
   function speak(text, sessionId) {
@@ -402,7 +359,6 @@
     speakQueue = [];
     speakingQueue = false;
 
-    // Wait for Android to release the mic before TTS starts
     setTimeout(() => {
       if (sessionId !== speechSessionId) return;
       speakChunk(text, sessionId);
@@ -524,12 +480,14 @@
     }
   }
 
-  function startEverything() {
-    unlockAudioOnce();
-    requestWakeLock();
-    startClapMonitor();
-    setTimeout(() => startRecognition(true), 300);
-  }
+  let lastTap = 0;
+  document.addEventListener('touchend', () => {
+    const now = Date.now();
+    if (now - lastTap < 300 && isSpeaking) {
+      interruptEverything();
+    }
+    lastTap = now;
+  });
 
   window.addEventListener('load', () => {
     statusDiv.innerText = 'Tap anywhere to start JARVIS...';
@@ -537,8 +495,10 @@
 
   document.addEventListener('click', () => {
     unlockAudioOnce();
-    if (!isMonitoringClaps) startEverything();
-    else if (!isSpeaking && Date.now() >= ignoreVoiceUntil) startRecognition(true);
+    requestWakeLock();
+    if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
+      startRecognition(true);
+    }
   });
 
   document.addEventListener('visibilitychange', () => {
