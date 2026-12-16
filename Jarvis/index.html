@@ -44,10 +44,12 @@
 <div id="status">Tap anywhere to start JARVIS...</div>
 
 <script>
-  // 🔴 PUT YOUR REAL API KEY HERE 🔴
-  const API_KEY = "AQ.Ab8RN6KdQSVKanTnBEnjetMIIYBruY26k-7XXwiYKTayUXw4XQ";
+  // 🔴 PUT YOUR VALID NEW API KEY HERE 🔴
+  const API_KEY = "AQ.Ab8RN6KmmERA9YPzO4ttGRaxFBbkAOJHewY-ilYx5Yi9VMly4g";
 
-  const MODEL_NAME = "gemini-3.5-flash-lite";
+  // Fastest non-thinking lite model from your model list
+  const MODEL_NAME = "gemini-3.1-flash-lite";
+
   const SILENCE_MS = 2500;
   const POST_SPEAK_WAIT_MS = 2000;
   const FETCH_TIMEOUT_MS = 30000;
@@ -321,7 +323,6 @@
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        const errText = await response.text();
         statusDiv.innerText = "API Error " + response.status;
         speak("Sir, API error " + response.status + ".", mySession);
         return;
