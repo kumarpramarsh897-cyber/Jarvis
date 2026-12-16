@@ -44,8 +44,8 @@
 <div id="status">Tap anywhere to start JARVIS...</div>
 
 <script>
-  // 🔴 PUT YOUR VALID NEW API KEY HERE (LINE 48) 🔴
-  const API_KEY = "AQ.Ab8RN6LwY10uHSSySjpujzGRhjrq0X2kUDdDiLKXUt1nbFMDdw";
+  // API key stays EMPTY on GitHub. It gets saved privately on your phone via prompt.
+  let API_KEY = localStorage.getItem("jarvis_key") || "";
 
   const MODEL_NAME = "gemini-3.1-flash-lite";
   const SILENCE_MS = 2500;
@@ -74,6 +74,16 @@
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let recognition = null;
   let isRecognizing = false;
+
+  function askForKeyIfNeeded() {
+    if (!API_KEY || API_KEY.trim() === "") {
+      const k = prompt("Paste your Gemini API key (saved only on this phone):");
+      if (k && k.trim()) {
+        API_KEY = k.trim();
+        localStorage.setItem("jarvis_key", API_KEY);
+      }
+    }
+  }
 
   function clearSilenceTimer() {
     if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
@@ -278,6 +288,8 @@
   }
 
   async function askGemini(prompt) {
+    askForKeyIfNeeded();
+
     if (!API_KEY || API_KEY.trim() === "") {
       isSpeaking = true;
       speak("Sir, my API key is missing.", ++speechSessionId);
@@ -370,6 +382,7 @@
 
   document.addEventListener('click', () => {
     unlockAudioOnce();
+    askForKeyIfNeeded();
     if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
       startRecognition(true);
     }
