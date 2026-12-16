@@ -44,7 +44,7 @@
 <div id="status">Tap anywhere to start JARVIS...</div>
 
 <script>
-  // API key stays EMPTY on GitHub. It gets saved privately on your phone via prompt.
+  // API key stays EMPTY on GitHub. Saved privately on your phone via prompt.
   let API_KEY = localStorage.getItem("jarvis_key") || "";
 
   const MODEL_NAME = "gemini-3.1-flash-lite";
@@ -68,6 +68,7 @@
   let lastSpokenTime = 0;
   let activeAbortController = null;
   let audioUnlocked = false;
+  let selectedVoice = null;
 
   let memory = { name: "JARVIS", owner: "Sir" };
 
@@ -83,6 +84,40 @@
         localStorage.setItem("jarvis_key", API_KEY);
       }
     }
+  }
+
+  // Pick a male English voice for JARVIS
+  function pickVoice() {
+    if (!window.speechSynthesis) return;
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) return;
+
+    selectedVoice =
+      voices.find(v => /en-GB/i.test(v.lang) && /male|daniel|george|arthur|oliver/i.test(v.name)) ||
+      voices.find(v => /en-US/i.test(v.lang) && /male|david|mark|guy|alex/i.test(v.name)) ||
+      voices.find(v => /en/i.test(v.lang) && /male/i.test(v.name)) ||
+      voices.find(v => /en-GB/i.test(v.lang)) ||
+      voices.find(v => /en-US/i.test(v.lang)) ||
+      voices.find(v => /^en/i.test(v.lang)) ||
+      voices[0];
+  }
+
+  if (window.speechSynthesis) {
+    pickVoice();
+    window.speechSynthesis.onvoiceschanged = pickVoice;
+  }
+
+  function unlockAudioOnce() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance("ready");
+      u.volume = 0.01;
+      u.rate = 1;
+      if (selectedVoice) u.voice = selectedVoice;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
   }
 
   function clearSilenceTimer() {
@@ -103,16 +138,6 @@
       } catch (e) {}
       recognition = null;
     }
-  }
-
-  function unlockAudioOnce() {
-    if (audioUnlocked) return;
-    audioUnlocked = true;
-    try {
-      const u = new SpeechSynthesisUtterance(' ');
-      u.volume = 0;
-      window.speechSynthesis.speak(u);
-    } catch (e) {}
   }
 
   function cleanPrompt(raw) {
@@ -239,6 +264,7 @@
   function speak(text, sessionId) {
     if (!window.speechSynthesis) {
       isSpeaking = false;
+      statusDiv.innerText = "TTS not supported on this browser.";
       return;
     }
 
@@ -247,15 +273,18 @@
     destroyRecognition();
     try { window.speechSynthesis.cancel(); } catch (e) {}
 
+    pickVoice();
+
     lastSpokenText = text;
     lastSpokenTime = Date.now();
     isSpeaking = true;
 
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'en-US';
-    utterance.rate = 1.05;
-    utterance.pitch = 0.9;
+    utterance.lang = 'en-GB';
+    utterance.rate = 0.95;
+    utterance.pitch = 0.72;   // deeper male tone
     utterance.volume = 1.0;
+    if (selectedVoice) utterance.voice = selectedVoice;
 
     utterance.onend = function() {
       if (sessionId !== speechSessionId) return;
@@ -268,10 +297,11 @@
       }, POST_SPEAK_WAIT_MS);
     };
 
-    utterance.onerror = function() {
+    utterance.onerror = function(e) {
       if (sessionId !== speechSessionId) return;
       isSpeaking = false;
       ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
+      statusDiv.innerText = "TTS ERR: " + (e.error || "unknown");
       setTimeout(() => {
         if (sessionId === speechSessionId) startRecognition(true);
       }, POST_SPEAK_WAIT_MS);
@@ -283,6 +313,7 @@
         window.speechSynthesis.speak(utterance);
       } catch (e) {
         isSpeaking = false;
+        statusDiv.innerText = "TTS failed to start.";
       }
     }, 400);
   }
@@ -377,6 +408,7 @@
   });
 
   window.addEventListener('load', () => {
+    pickVoice();
     statusDiv.innerText = 'Tap anywhere to start JARVIS...';
   });
 
