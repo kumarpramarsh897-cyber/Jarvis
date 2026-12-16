@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>JARVIS Hologram</title>
+<style>
+  body, html {
+    margin: 0; padding: 0; background-color: #000; height: 100%; overflow: hidden;
+    touch-action: none;
+  }
+  #video-container {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    display: flex; justify-content: center; align-items: center;
+    z-index: 1;
+  }
+  #jarvis-video {
+    width: 100vw;
+    height: 100vh;
+    object-fit: contain;
+    mix-blend-mode: screen;
+    filter: contrast(1.35) brightness(0.95);
+  }
+  #status {
+    position: fixed; bottom: 20px; width: 100%; text-align: center;
+    color: cyan; font-family: monospace; font-size: 16px; z-index: 2;
+    text-shadow: 1px 1px 2px black;
+    padding: 0 16px;
+    box-sizing: border-box;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>
+</head>
+<body>
+
+<div id="video-container">
+  <video id="jarvis-video" autoplay loop muted playsinline src="jarvis.mp4"></video>
+</div>
+
+<div id="status">Clap twice or say "Jarvis" to wake up...</div>
+
+<script>
+  // 🔴 PUT YOUR REAL API KEY HERE 🔴
+  const API_KEY = "AQ.Ab8RN6ITycO92b6pNSSC0bslAlGZfq9QL0prV9pxD0rkxfY16Q";
+
+  // Fastest available model
+  const MODEL_NAME = "gemini-3.5-flash-lite";
+
+  // 3 seconds to speak before sending
+  const SILENCE_MS = 3000;
+
+  // Echo lock after Jarvis finishes speaking
+  const POST_SPEAK_WAIT_MS = 1200;
+  const FETCH_TIMEOUT_MS = 15000;
+
+  // Clap / loud spike detection
+  const CLAP_THRESHOLD = 0.22;
+  const CLAP_COOLDOWN_MS = 350;
+  const DOUBLE_CLAP_WINDOW_MS = 1300;
+
+  const statusDiv = document.getElementById('status');
+
+  let isSpeaking = false;
+  let ignoreVoiceUntil = 0;
+  let speechSessionId = 0;
+  let chatHistory = [];
+
+  let pendingTranscript = "";
+  let silenceTimer = null;
+  let lastHandledFinal = "";
+  let lastHandledTime = 0;
+
+  let lastSpokenText = "";
+  let lastSpokenTime = 0;
+
+  let activeAbortController = null;
+
+  // Audio clap state
+  let audioCtx = null;
+  let analyser = null;
+  let micStream = null;
+  let clapCheckTimer = null;
+  let lastClapTime = 0;
+  let firstClapTime = 0;
+  let isMonitoringClaps = false;
+
+  // Identity memory
+  function getSavedMemory() {
+    try { return JSON.parse(localStorage.getItem("jarvis_memory") || "{}"); }
+    catch (e) { return {}; }
+  }
+  function saveMemory(mem) {
+    try { localStorage.setItem("jarvis_memory", JSON.stringify(mem)); } catch (e) {}
+  }
+  let memory = getSavedMemory();
+  if (!memory.name) { memory.name = "JARVIS"; memory.owner = "Sir"; saveMemory(memory); }
+
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
+  let isRecognizing = false;
+
+  function interruptEverything(reason) {
+    speechSessionId++;
+    isSpeaking = false;
+    pendingTranscript = "";
+    clearSilenceTimer();
+    speakQueue = [];
+    speakingQueue = false;
+
+    if (activeAbortController) {
+      try { activeAbortController.abort(); } catch (e) {}
+      activeAbortController = null;
+    }
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+
+    ignoreVoiceUntil = Date.now() + 200;
+    statusDiv.innerText = "Interrupted. Listening...";
+    setTimeout(() => startRecognition(true), 220);
+  }
+
+  async function startClapMonitor() {
+    if (isMonitoringClaps) return;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const source = audioCtx.createMediaStreamSource(micStream);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      isMonitoringClaps = true;
+
+      const data = new Uint8Array(analyser.fftSize);
+      clapCheckTimer = setInterval(() => {
+        if (!analyser) return;
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const now = Date.now();
+
+        if (rms > CLAP_THRESHOLD && (now - lastClapTime) > CLAP_COOLDOWN_MS) {
+          lastClapTime = now;
+
+          if (isSpeaking) {
+            interruptEverything("loud spike while speaking");
+            firstClapTime = 0;
+            return;
+          }
+
+          if (firstClapTime && (now - firstClapTime) <= DOUBLE_CLAP_WINDOW_MS) {
+            firstClapTime = 0;
+            interruptEverything("double clap");
+          } else {
+            firstClapTime = now;
+          }
+        }
+      }, 40);
+    } catch (e) {}
+  }
+
+  function clearSilenceTimer() {
+    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
+  }
+
+  function destroyRecognition() {
+    clearSilenceTimer();
+    pendingTranscript = "";
+    isRecognizing = false;
+    if (recognition) {
+      try {
+        recognition.onstart = null;
+        recognition.onresult = null;
+        recognition.onend = null;
+        recognition.onerror = null;
+        recognition.abort();
+      } catch (e) {}
+      recognition = null;
+    }
+  }
+
+  function cleanPrompt(raw) {
+    let text = (raw || "").trim();
+    text = text.replace(/\bjarvis\b/gi, " ").replace(/\s+/g, " ").replace(/^[,.\s]+/, "").trim();
+    return text;
+  }
+
+  function isLikelyEcho(text) {
+    const norm = text.toLowerCase().trim();
+    if (norm.length < 2) return true;
+    if (["sir", "jarvis", "api", "error", "sir i", "sir api"].includes(norm)) return true;
+
+    if (lastSpokenText && (Date.now() - lastSpokenTime) < 5000) {
+      const spokenLower = lastSpokenText.toLowerCase();
+      if (spokenLower.includes(norm) && norm.length >= 4) return true;
+      const words = norm.split(/\s+/).filter(w => w.length > 2);
+      if (words.length > 0) {
+        const matches = words.filter(w => spokenLower.includes(w));
+        if (matches.length / words.length >= 0.7) return true;
+      }
+    }
+    return false;
+  }
+
+  function submitQuestion(rawText) {
+    const prompt = cleanPrompt(rawText);
+    if (prompt.length < 2) return;
+    if (isSpeaking) return;
+
+    if (/\b(your name is|remember your name|you are called)\b/i.test(prompt)) {
+      const match = prompt.match(/\b(?:your name is|you are called|remember your name is?)\s+([a-z0-9 ]+)/i);
+      if (match && match[1]) {
+        memory.name = match[1].trim().toUpperCase();
+        saveMemory(memory);
+      }
+    }
+
+    if (isLikelyEcho(prompt)) return;
+
+    const norm = prompt.toLowerCase();
+    if (norm === lastHandledFinal && (Date.now() - lastHandledTime) < 1200) return;
+    lastHandledFinal = norm;
+    lastHandledTime = Date.now();
+
+    pendingTranscript = "";
+    clearSilenceTimer();
+    statusDiv.innerText = "Jarvis is thinking...";
+    askGemini(prompt);
+  }
+
+  function createRecognition() {
+    if (!SpeechRecognition) {
+      statusDiv.innerText = "SpeechRecognition not supported in this browser.";
+      return null;
+    }
+
+    const rec = new SpeechRecognition();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+
+    rec.onstart = function() { isRecognizing = true; };
+
+    rec.onresult = function(event) {
+      if (isSpeaking || Date.now() < ignoreVoiceUntil) return;
+
+      let interimText = "";
+      let finalText = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript.trim();
+        if (!transcript) continue;
+        if (event.results[i].isFinal) finalText += " " + transcript;
+        else interimText += " " + transcript;
+      }
+      interimText = interimText.toLowerCase().trim();
+      finalText = finalText.toLowerCase().trim();
+
+      if (interimText) statusDiv.innerText = "Hearing: " + interimText;
+      if (!interimText && !finalText) return;
+
+      if (finalText && finalText.length >= 2) {
+        clearSilenceTimer();
+        pendingTranscript = "";
+        submitQuestion(finalText);
+        return;
+      }
+
+      if (interimText) {
+        pendingTranscript = interimText;
+        clearSilenceTimer();
+        silenceTimer = setTimeout(() => {
+          if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
+            const textToSend = pendingTranscript;
+            pendingTranscript = "";
+            submitQuestion(textToSend);
+          }
+        }, SILENCE_MS);
+      }
+    };
+
+    rec.onend = function() {
+      isRecognizing = false;
+      if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
+        setTimeout(() => startRecognition(false), 100);
+      }
+    };
+
+    rec.onerror = function(event) {
+      isRecognizing = false;
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        statusDiv.innerText = "Microphone permission blocked.";
+        return;
+      }
+      if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
+        setTimeout(() => startRecognition(false), 100);
+      }
+    };
+
+    return rec;
+  }
+
+  function startRecognition(forceFresh = false) {
+    if (!SpeechRecognition || isSpeaking || Date.now() < ignoreVoiceUntil) return;
+    if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) return;
+    if (forceFresh) destroyRecognition();
+    if (!recognition) recognition = createRecognition();
+    if (!recognition || isRecognizing) return;
+    try { recognition.start(); } catch (e) { isRecognizing = false; }
+  }
+
+  function restartRecognition(forceFresh = false) {
+    setTimeout(() => startRecognition(forceFresh), 100);
+  }
+
+  setInterval(() => {
+    if (isSpeaking || Date.now() < ignoreVoiceUntil) return;
+    if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) return;
+    if (!isRecognizing) startRecognition(false);
+  }, 1500);
+
+  let speakQueue = [];
+  let speakingQueue = false;
+
+  function speakChunk(text, sessionId) {
+    if (sessionId !== speechSessionId) return;
+    speakQueue.push({ text, sessionId });
+    if (!speakingQueue) processSpeakQueue(sessionId);
+  }
+
+  function processSpeakQueue(sessionId) {
+    if (sessionId !== speechSessionId) { speakingQueue = false; return; }
+    if (speakQueue.length === 0) {
+      speakingQueue = false;
+      isSpeaking = false;
+      lastSpokenTime = Date.now();
+      ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
+      setTimeout(() => {
+        if (sessionId === speechSessionId && !speakingQueue) {
+          statusDiv.innerText = 'Listening...';
+          restartRecognition(true);
+        }
+      }, POST_SPEAK_WAIT_MS);
+      return;
+    }
+
+    speakingQueue = true;
+    const { text } = speakQueue.shift();
+    lastSpokenText = (lastSpokenText + " " + text).trim().slice(-300);
+    lastSpokenTime = Date.now();
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'en-US';
+    utterance.rate = 1.05;
+    utterance.pitch = 0.9;
+    utterance.volume = 1.0;
+
+    utterance.onend = () => processSpeakQueue(sessionId);
+    utterance.onerror = () => processSpeakQueue(sessionId);
+
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function speak(text, sessionId) {
+    if (!window.speechSynthesis) {
+      isSpeaking = false;
+      return;
+    }
+
+    clearSilenceTimer();
+    pendingTranscript = "";
+    destroyRecognition();
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+
+    lastSpokenText = text;
+    lastSpokenTime = Date.now();
+    isSpeaking = true;
+    speakQueue = [];
+    speakingQueue = false;
+    speakChunk(text, sessionId);
+  }
+
+  async function askGemini(prompt) {
+    if (!API_KEY || API_KEY.trim() === "") {
+      isSpeaking = true;
+      speak("Sir, my API key is missing.", ++speechSessionId);
+      return;
+    }
+
+    const mySession = ++speechSessionId;
+    isSpeaking = true;
+    lastSpokenText = "";
+    chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+    if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+
+    const controller = new AbortController();
+    activeAbortController = controller;
+
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+    try {
+      const identityName = memory.name || "JARVIS";
+      const ownerName = memory.owner || "Sir";
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:streamGenerateContent?alt=sse&key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{
+                text: `You are ${identityName}, a personal AI assistant. Your name is ALWAYS ${identityName}. Never mention Gemini, Google, or being a Google AI. If asked who you are, what your name is, or what model you are, always say your name is ${identityName} and you are an AI assistant created for ${ownerName}. Address the user as ${ownerName}. Reply in 1 short sentence.`
+              }]
+            },
+            generationConfig: {
+              maxOutputTokens: 120,
+              temperature: 0.7
+            },
+            contents: chatHistory
+          })
+        }
+      );
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        speak("Sir, API error.", mySession);
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let fullReply = "";
+      let spokenLength = 0;
+      let buffer = "";
+      speakQueue = [];
+      speakingQueue = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+
+          try {
+            const parsed = JSON.parse(jsonStr);
+            const partText = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (partText) {
+              fullReply += partText;
+              const newText = fullReply.slice(spokenLength);
+              const sentenceEnd = newText.search(/[.!?]\s/);
+              if (sentenceEnd !== -1) {
+                const chunkToSpeak = newText.slice(0, sentenceEnd + 1).trim();
+                if (chunkToSpeak) {
+                  spokenLength += sentenceEnd + 1;
+                  speakChunk(chunkToSpeak, mySession);
+                }
+              }
+            }
+          } catch (e) {}
+        }
+      }
+
+      const remaining = fullReply.slice(spokenLength).trim();
+      if (remaining) speakChunk(remaining, mySession);
+
+      statusDiv.innerText = "Jarvis: " + fullReply;
+      chatHistory.push({ role: "model", parts: [{ text: fullReply }] });
+
+      if (!speakingQueue && speakQueue.length === 0) {
+        lastSpokenText = fullReply;
+        lastSpokenTime = Date.now();
+        isSpeaking = false;
+        ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
+        setTimeout(() => {
+          if (mySession === speechSessionId) restartRecognition(true);
+        }, POST_SPEAK_WAIT_MS);
+      }
+    } catch (error) {
+      clearTimeout(timeoutId);
+      if (error.name !== 'AbortError') {
+        if (mySession === speechSessionId) speak("Sir, connection error.", mySession);
+      }
+    } finally {
+      if (activeAbortController === controller) activeAbortController = null;
+    }
+  }
+
+  window.addEventListener('load', () => {
+    startClapMonitor();
+    setTimeout(() => startRecognition(true), 300);
+  });
+
+  document.addEventListener('click', () => {
+    if (!isSpeaking && Date.now() >= ignoreVoiceUntil) startRecognition(true);
+  });
+</script>
+</body>
+</html>
