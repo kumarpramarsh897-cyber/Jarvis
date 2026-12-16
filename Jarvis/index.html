@@ -48,11 +48,8 @@
   const API_KEY = "AQ.Ab8RN6ITycO92b6pNSSC0bslAlGZfq9QL0prV9pxD0rkxfY16Q";
 
   const MODEL_NAME = "gemini-3.5-flash-lite";
-
-  // Timings
-  const SILENCE_MS = 2500;             // Give you ~2.5-3s to finish talking
-  const PRE_SPEAK_RELEASE_MS = 350;    // Release mic before TTS (fixes Vivo audio-busy)
-  const POST_SPEAK_WAIT_MS = 3000;     // 3-second lock after TTS so it never hears itself
+  const SILENCE_MS = 2500;
+  const POST_SPEAK_WAIT_MS = 2500;
   const FETCH_TIMEOUT_MS = 15000;
 
   const statusDiv = document.getElementById('status');
@@ -72,56 +69,11 @@
   let activeAbortController = null;
   let audioUnlocked = false;
 
-  function getSavedMemory() {
-    try { return JSON.parse(localStorage.getItem("jarvis_memory") || "{}"); }
-    catch (e) { return {}; }
-  }
-  function saveMemory(mem) {
-    try { localStorage.setItem("jarvis_memory", JSON.stringify(mem)); } catch (e) {}
-  }
-  let memory = getSavedMemory();
-  if (!memory.name) { memory.name = "JARVIS"; memory.owner = "Sir"; saveMemory(memory); }
+  let memory = { name: "JARVIS", owner: "Sir" };
 
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let recognition = null;
   let isRecognizing = false;
-
-  let wakeLock = null;
-  async function requestWakeLock() {
-    try {
-      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
-    } catch (e) {}
-  }
-
-  function unlockAudioOnce() {
-    if (audioUnlocked) return;
-    audioUnlocked = true;
-    try {
-      const u = new SpeechSynthesisUtterance(' ');
-      u.volume = 0;
-      window.speechSynthesis.speak(u);
-    } catch (e) {}
-  }
-
-  function interruptEverything() {
-    speechSessionId++;
-    isSpeaking = false;
-    pendingTranscript = "";
-    clearSilenceTimer();
-    speakQueue = [];
-    speakingQueue = false;
-
-    if (activeAbortController) {
-      try { activeAbortController.abort(); } catch (e) {}
-      activeAbortController = null;
-    }
-    try { window.speechSynthesis.cancel(); } catch (e) {}
-    destroyRecognition();
-
-    ignoreVoiceUntil = Date.now() + 350;
-    statusDiv.innerText = "Interrupted. Listening...";
-    setTimeout(() => startRecognition(true), 400);
-  }
 
   function clearSilenceTimer() {
     if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
@@ -143,6 +95,16 @@
     }
   }
 
+  function unlockAudioOnce() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try {
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+
   function cleanPrompt(raw) {
     let text = (raw || "").trim();
     text = text.replace(/\bjarvis\b/gi, " ").replace(/\s+/g, " ").replace(/^[,.\s]+/, "").trim();
@@ -152,16 +114,10 @@
   function isLikelyEcho(text) {
     const norm = text.toLowerCase().trim();
     if (norm.length < 2) return true;
-    if (["sir", "jarvis", "api", "error", "sir i", "sir api"].includes(norm)) return true;
-
-    if (lastSpokenText && (Date.now() - lastSpokenTime) < 7000) {
+    if (["sir", "jarvis", "api", "error"].includes(norm)) return true;
+    if (lastSpokenText && (Date.now() - lastSpokenTime) < 6000) {
       const spokenLower = lastSpokenText.toLowerCase();
       if (spokenLower.includes(norm) && norm.length >= 4) return true;
-      const words = norm.split(/\s+/).filter(w => w.length > 2);
-      if (words.length > 0) {
-        const matches = words.filter(w => spokenLower.includes(w));
-        if (matches.length / words.length >= 0.7) return true;
-      }
     }
     return false;
   }
@@ -170,20 +126,6 @@
     const prompt = cleanPrompt(rawText);
     if (prompt.length < 2) return;
     if (isSpeaking) return;
-
-    if (/^(stop|cancel|shut up|quiet|silence)$/i.test(prompt)) {
-      interruptEverything();
-      return;
-    }
-
-    if (/\b(your name is|remember your name|you are called)\b/i.test(prompt)) {
-      const match = prompt.match(/\b(?:your name is|you are called|remember your name is?)\s+([a-z0-9 ]+)/i);
-      if (match && match[1]) {
-        memory.name = match[1].trim().toUpperCase();
-        saveMemory(memory);
-      }
-    }
-
     if (isLikelyEcho(prompt)) return;
 
     const norm = prompt.toLowerCase();
@@ -253,7 +195,7 @@
     rec.onend = function() {
       isRecognizing = false;
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 200);
+        setTimeout(() => startRecognition(false), 300);
       }
     };
 
@@ -263,8 +205,9 @@
         statusDiv.innerText = "Microphone permission blocked.";
         return;
       }
+      // Silently retry on 'audio-busy' / 'aborted' / google recording conflict
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 350);
+        setTimeout(() => startRecognition(false), 800);
       }
     };
 
@@ -284,16 +227,6 @@
     }
   }
 
-  function restartRecognition(forceFresh = false) {
-    setTimeout(() => startRecognition(forceFresh), 200);
-  }
-
-  setInterval(() => {
-    if (isSpeaking || Date.now() < ignoreVoiceUntil) return;
-    if (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) return;
-    if (!isRecognizing) startRecognition(false);
-  }, 2000);
-
   let speakQueue = [];
   let speakingQueue = false;
 
@@ -305,6 +238,7 @@
 
   function processSpeakQueue(sessionId) {
     if (sessionId !== speechSessionId) { speakingQueue = false; return; }
+
     if (speakQueue.length === 0) {
       speakingQueue = false;
       isSpeaking = false;
@@ -313,7 +247,7 @@
       setTimeout(() => {
         if (sessionId === speechSessionId && !speakingQueue) {
           statusDiv.innerText = 'Listening...';
-          restartRecognition(true);
+          startRecognition(true);
         }
       }, POST_SPEAK_WAIT_MS);
       return;
@@ -331,22 +265,17 @@
     utterance.volume = 1.0;
 
     utterance.onend = () => processSpeakQueue(sessionId);
-    utterance.onerror = () => {
-      setTimeout(() => processSpeakQueue(sessionId), 350);
-    };
+    utterance.onerror = () => setTimeout(() => processSpeakQueue(sessionId), 400);
 
     try {
       window.speechSynthesis.speak(utterance);
     } catch (e) {
-      setTimeout(() => processSpeakQueue(sessionId), 350);
+      setTimeout(() => processSpeakQueue(sessionId), 400);
     }
   }
 
   function speak(text, sessionId) {
-    if (!window.speechSynthesis) {
-      isSpeaking = false;
-      return;
-    }
+    if (!window.speechSynthesis) { isSpeaking = false; return; }
 
     clearSilenceTimer();
     pendingTranscript = "";
@@ -362,7 +291,7 @@
     setTimeout(() => {
       if (sessionId !== speechSessionId) return;
       speakChunk(text, sessionId);
-    }, PRE_SPEAK_RELEASE_MS);
+    }, 450);
   }
 
   async function askGemini(prompt) {
@@ -467,7 +396,7 @@
         isSpeaking = false;
         ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
         setTimeout(() => {
-          if (mySession === speechSessionId) restartRecognition(true);
+          if (mySession === speechSessionId) startRecognition(true);
         }, POST_SPEAK_WAIT_MS);
       }
     } catch (error) {
@@ -484,7 +413,13 @@
   document.addEventListener('touchend', () => {
     const now = Date.now();
     if (now - lastTap < 300 && isSpeaking) {
-      interruptEverything();
+      speechSessionId++;
+      isSpeaking = false;
+      if (activeAbortController) { try { activeAbortController.abort(); } catch (e) {} }
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+      ignoreVoiceUntil = Date.now() + 600;
+      statusDiv.innerText = "Interrupted.";
+      setTimeout(() => startRecognition(true), 650);
     }
     lastTap = now;
   });
@@ -495,14 +430,9 @@
 
   document.addEventListener('click', () => {
     unlockAudioOnce();
-    requestWakeLock();
     if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
       startRecognition(true);
     }
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (wakeLock !== null && document.visibilityState === 'visible') requestWakeLock();
   });
 </script>
 </body>
