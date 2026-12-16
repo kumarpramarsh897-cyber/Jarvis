@@ -1,7 +1,11 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
 <title>JARVIS Hologram</title>
 <style>
   body, html {
@@ -37,23 +41,21 @@
   <video id="jarvis-video" autoplay loop muted playsinline src="jarvis.mp4"></video>
 </div>
 
-<div id="status">Clap twice or say "Jarvis" to wake up...</div>
+<div id="status">Tap anywhere to start JARVIS...</div>
 
 <script>
   // 🔴 PUT YOUR REAL API KEY HERE 🔴
   const API_KEY = "AQ.Ab8RN6ITycO92b6pNSSC0bslAlGZfq9QL0prV9pxD0rkxfY16Q";
 
-  // Fastest available model
   const MODEL_NAME = "gemini-3.5-flash-lite";
 
-  // 3 seconds to speak before sending
-  const SILENCE_MS = 3000;
-
-  // Echo lock after Jarvis finishes speaking
-  const POST_SPEAK_WAIT_MS = 1200;
+  // Timings for Android Chrome audio conflict
+  const SILENCE_MS = 3000;             // 3s to finish speaking
+  const PRE_SPEAK_RELEASE_MS = 400;    // Wait for Android to release mic before TTS
+  const POST_SPEAK_WAIT_MS = 2000;     // Wait 2s after TTS ends before mic restarts
   const FETCH_TIMEOUT_MS = 15000;
 
-  // Clap / loud spike detection
+  // Clap detection
   const CLAP_THRESHOLD = 0.22;
   const CLAP_COOLDOWN_MS = 350;
   const DOUBLE_CLAP_WINDOW_MS = 1300;
@@ -72,10 +74,8 @@
 
   let lastSpokenText = "";
   let lastSpokenTime = 0;
-
   let activeAbortController = null;
 
-  // Audio clap state
   let audioCtx = null;
   let analyser = null;
   let micStream = null;
@@ -84,7 +84,8 @@
   let firstClapTime = 0;
   let isMonitoringClaps = false;
 
-  // Identity memory
+  let audioUnlocked = false;
+
   function getSavedMemory() {
     try { return JSON.parse(localStorage.getItem("jarvis_memory") || "{}"); }
     catch (e) { return {}; }
@@ -98,6 +99,23 @@
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let recognition = null;
   let isRecognizing = false;
+
+  let wakeLock = null;
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+    } catch (e) {}
+  }
+
+  function unlockAudioOnce() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try {
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
+  }
 
   function interruptEverything(reason) {
     speechSessionId++;
@@ -113,9 +131,9 @@
     }
     try { window.speechSynthesis.cancel(); } catch (e) {}
 
-    ignoreVoiceUntil = Date.now() + 200;
+    ignoreVoiceUntil = Date.now() + 300;
     statusDiv.innerText = "Interrupted. Listening...";
-    setTimeout(() => startRecognition(true), 220);
+    setTimeout(() => startRecognition(true), 350);
   }
 
   async function startClapMonitor() {
@@ -123,6 +141,9 @@
     try {
       micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') {
+        try { await audioCtx.resume(); } catch (e) {}
+      }
       const source = audioCtx.createMediaStreamSource(micStream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 512;
@@ -149,7 +170,6 @@
             firstClapTime = 0;
             return;
           }
-
           if (firstClapTime && (now - firstClapTime) <= DOUBLE_CLAP_WINDOW_MS) {
             firstClapTime = 0;
             interruptEverything("double clap");
@@ -192,7 +212,7 @@
     if (norm.length < 2) return true;
     if (["sir", "jarvis", "api", "error", "sir i", "sir api"].includes(norm)) return true;
 
-    if (lastSpokenText && (Date.now() - lastSpokenTime) < 5000) {
+    if (lastSpokenText && (Date.now() - lastSpokenTime) < 7000) {
       const spokenLower = lastSpokenText.toLowerCase();
       if (spokenLower.includes(norm) && norm.length >= 4) return true;
       const words = norm.split(/\s+/).filter(w => w.length > 2);
@@ -283,7 +303,7 @@
     rec.onend = function() {
       isRecognizing = false;
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 100);
+        setTimeout(() => startRecognition(false), 150);
       }
     };
 
@@ -294,7 +314,7 @@
         return;
       }
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
-        setTimeout(() => startRecognition(false), 100);
+        setTimeout(() => startRecognition(false), 150);
       }
     };
 
@@ -311,7 +331,7 @@
   }
 
   function restartRecognition(forceFresh = false) {
-    setTimeout(() => startRecognition(forceFresh), 100);
+    setTimeout(() => startRecognition(forceFresh), 150);
   }
 
   setInterval(() => {
@@ -357,7 +377,10 @@
     utterance.volume = 1.0;
 
     utterance.onend = () => processSpeakQueue(sessionId);
-    utterance.onerror = () => processSpeakQueue(sessionId);
+    utterance.onerror = (e) => {
+      statusDiv.innerText = "TTS error: " + (e.error || "unknown");
+      setTimeout(() => processSpeakQueue(sessionId), 400);
+    };
 
     window.speechSynthesis.speak(utterance);
   }
@@ -378,7 +401,12 @@
     isSpeaking = true;
     speakQueue = [];
     speakingQueue = false;
-    speakChunk(text, sessionId);
+
+    // Wait for Android to release the mic before TTS starts
+    setTimeout(() => {
+      if (sessionId !== speechSessionId) return;
+      speakChunk(text, sessionId);
+    }, PRE_SPEAK_RELEASE_MS);
   }
 
   async function askGemini(prompt) {
@@ -396,7 +424,6 @@
 
     const controller = new AbortController();
     activeAbortController = controller;
-
     const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
@@ -497,13 +524,25 @@
     }
   }
 
-  window.addEventListener('load', () => {
+  function startEverything() {
+    unlockAudioOnce();
+    requestWakeLock();
     startClapMonitor();
     setTimeout(() => startRecognition(true), 300);
+  }
+
+  window.addEventListener('load', () => {
+    statusDiv.innerText = 'Tap anywhere to start JARVIS...';
   });
 
   document.addEventListener('click', () => {
-    if (!isSpeaking && Date.now() >= ignoreVoiceUntil) startRecognition(true);
+    unlockAudioOnce();
+    if (!isMonitoringClaps) startEverything();
+    else if (!isSpeaking && Date.now() >= ignoreVoiceUntil) startRecognition(true);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (wakeLock !== null && document.visibilityState === 'visible') requestWakeLock();
   });
 </script>
 </body>
