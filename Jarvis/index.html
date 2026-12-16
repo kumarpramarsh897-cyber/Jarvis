@@ -49,8 +49,8 @@
 
   const MODEL_NAME = "gemini-3.5-flash-lite";
   const SILENCE_MS = 2500;
-  const POST_SPEAK_WAIT_MS = 2500;
-  const FETCH_TIMEOUT_MS = 15000;
+  const POST_SPEAK_WAIT_MS = 2000;
+  const FETCH_TIMEOUT_MS = 30000;
 
   const statusDiv = document.getElementById('status');
 
@@ -205,7 +205,6 @@
         statusDiv.innerText = "Microphone permission blocked.";
         return;
       }
-      // Silently retry on 'audio-busy' / 'aborted' / google recording conflict
       if (!isSpeaking && Date.now() >= ignoreVoiceUntil) {
         setTimeout(() => startRecognition(false), 800);
       }
@@ -227,55 +226,11 @@
     }
   }
 
-  let speakQueue = [];
-  let speakingQueue = false;
-
-  function speakChunk(text, sessionId) {
-    if (sessionId !== speechSessionId) return;
-    speakQueue.push({ text, sessionId });
-    if (!speakingQueue) processSpeakQueue(sessionId);
-  }
-
-  function processSpeakQueue(sessionId) {
-    if (sessionId !== speechSessionId) { speakingQueue = false; return; }
-
-    if (speakQueue.length === 0) {
-      speakingQueue = false;
+  function speak(text, sessionId) {
+    if (!window.speechSynthesis) {
       isSpeaking = false;
-      lastSpokenTime = Date.now();
-      ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
-      setTimeout(() => {
-        if (sessionId === speechSessionId && !speakingQueue) {
-          statusDiv.innerText = 'Listening...';
-          startRecognition(true);
-        }
-      }, POST_SPEAK_WAIT_MS);
       return;
     }
-
-    speakingQueue = true;
-    const { text } = speakQueue.shift();
-    lastSpokenText = (lastSpokenText + " " + text).trim().slice(-300);
-    lastSpokenTime = Date.now();
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'en-US';
-    utterance.rate = 1.05;
-    utterance.pitch = 0.9;
-    utterance.volume = 1.0;
-
-    utterance.onend = () => processSpeakQueue(sessionId);
-    utterance.onerror = () => setTimeout(() => processSpeakQueue(sessionId), 400);
-
-    try {
-      window.speechSynthesis.speak(utterance);
-    } catch (e) {
-      setTimeout(() => processSpeakQueue(sessionId), 400);
-    }
-  }
-
-  function speak(text, sessionId) {
-    if (!window.speechSynthesis) { isSpeaking = false; return; }
 
     clearSilenceTimer();
     pendingTranscript = "";
@@ -285,13 +240,41 @@
     lastSpokenText = text;
     lastSpokenTime = Date.now();
     isSpeaking = true;
-    speakQueue = [];
-    speakingQueue = false;
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'en-US';
+    utterance.rate = 1.05;
+    utterance.pitch = 0.9;
+    utterance.volume = 1.0;
+
+    utterance.onend = function() {
+      if (sessionId !== speechSessionId) return;
+      isSpeaking = false;
+      lastSpokenTime = Date.now();
+      ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
+      statusDiv.innerText = "Listening...";
+      setTimeout(() => {
+        if (sessionId === speechSessionId) startRecognition(true);
+      }, POST_SPEAK_WAIT_MS);
+    };
+
+    utterance.onerror = function() {
+      if (sessionId !== speechSessionId) return;
+      isSpeaking = false;
+      ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
+      setTimeout(() => {
+        if (sessionId === speechSessionId) startRecognition(true);
+      }, POST_SPEAK_WAIT_MS);
+    };
 
     setTimeout(() => {
       if (sessionId !== speechSessionId) return;
-      speakChunk(text, sessionId);
-    }, 450);
+      try {
+        window.speechSynthesis.speak(utterance);
+      } catch (e) {
+        isSpeaking = false;
+      }
+    }, 400);
   }
 
   async function askGemini(prompt) {
@@ -316,7 +299,7 @@
       const ownerName = memory.owner || "Sir";
 
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:streamGenerateContent?alt=sse&key=${API_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${API_KEY}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -328,8 +311,7 @@
               }]
             },
             generationConfig: {
-              maxOutputTokens: 120,
-              temperature: 0.7
+              maxOutputTokens: 120
             },
             contents: chatHistory
           })
@@ -339,70 +321,28 @@
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        speak("Sir, API error.", mySession);
+        const errText = await response.text();
+        statusDiv.innerText = "API Error " + response.status;
+        speak("Sir, API error " + response.status + ".", mySession);
         return;
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let fullReply = "";
-      let spokenLength = 0;
-      let buffer = "";
-      speakQueue = [];
-      speakingQueue = false;
+      const data = await response.json();
+      const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Sir, I am busy.";
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+      statusDiv.innerText = "Jarvis: " + replyText;
+      chatHistory.push({ role: "model", parts: [{ text: replyText }] });
 
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || "";
+      speak(replyText, mySession);
 
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const jsonStr = trimmed.slice(5).trim();
-          if (!jsonStr || jsonStr === "[DONE]") continue;
-
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const partText = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (partText) {
-              fullReply += partText;
-              const newText = fullReply.slice(spokenLength);
-              const sentenceEnd = newText.search(/[.!?]\s/);
-              if (sentenceEnd !== -1) {
-                const chunkToSpeak = newText.slice(0, sentenceEnd + 1).trim();
-                if (chunkToSpeak) {
-                  spokenLength += sentenceEnd + 1;
-                  speakChunk(chunkToSpeak, mySession);
-                }
-              }
-            }
-          } catch (e) {}
-        }
-      }
-
-      const remaining = fullReply.slice(spokenLength).trim();
-      if (remaining) speakChunk(remaining, mySession);
-
-      statusDiv.innerText = "Jarvis: " + fullReply;
-      chatHistory.push({ role: "model", parts: [{ text: fullReply }] });
-
-      if (!speakingQueue && speakQueue.length === 0) {
-        lastSpokenText = fullReply;
-        lastSpokenTime = Date.now();
-        isSpeaking = false;
-        ignoreVoiceUntil = Date.now() + POST_SPEAK_WAIT_MS;
-        setTimeout(() => {
-          if (mySession === speechSessionId) startRecognition(true);
-        }, POST_SPEAK_WAIT_MS);
-      }
     } catch (error) {
       clearTimeout(timeoutId);
-      if (error.name !== 'AbortError') {
-        if (mySession === speechSessionId) speak("Sir, connection error.", mySession);
+      if (error.name === 'AbortError') {
+        statusDiv.innerText = "Request timed out.";
+        speak("Sir, the request timed out.", mySession);
+      } else {
+        statusDiv.innerText = "Connection error.";
+        speak("Sir, connection error.", mySession);
       }
     } finally {
       if (activeAbortController === controller) activeAbortController = null;
